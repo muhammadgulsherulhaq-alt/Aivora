@@ -683,7 +683,245 @@ draw();
 area.appendChild(b);
 });
 };
+function aivoraFixMp4(input){
+const src=new Uint8Array(input);
+const dv=new DataView(src.buffer,src.byteOffset,src.byteLength);
+const u32=o=>dv.getUint32(o);
+const i32=o=>dv.getInt32(o);
+const u64=o=>dv.getUint32(o)*4294967296+dv.getUint32(o+4);
+const tag=o=>String.fromCharCode(src[o],src[o+1],src[o+2],src[o+3]);
 
+function kids(start,end){
+const out=[];
+let p=start;
+while(p+8<=end){
+let size=u32(p);
+const type=tag(p+4);
+let head=8;
+if(size===1){size=u64(p+8);head=16;}
+else if(size===0)size=end-p;
+if(size<head||p+size>end)break;
+out.push({type,start:p,end:p+size,body:p+head});
+p+=size;
+}
+return out;
+}
+const find=(list,t)=>list.find(b=>b.type===t);
+const all=(list,t)=>list.filter(b=>b.type===t);
+
+function cat(parts){
+let n=0;for(const a of parts)n+=a.length;
+const o=new Uint8Array(n);
+let p=0;for(const a of parts){o.set(a,p);p+=a.length;}
+return o;
+}
+function box(type,...parts){
+const body=cat(parts);
+const o=new Uint8Array(8+body.length);
+new DataView(o.buffer).setUint32(0,o.length);
+for(let i=0;i<4;i++)o[4+i]=type.charCodeAt(i);
+o.set(body,8);
+return o;
+}
+function u32b(...vals){
+const o=new Uint8Array(vals.length*4);
+const d=new DataView(o.buffer);
+vals.forEach((v,i)=>d.setUint32(i*4,v>>>0));
+return o;
+}
+
+const top=kids(0,src.length);
+const moov=find(top,'moov');
+if(!moov)throw new Error('no moov');
+const moovKids=kids(moov.body,moov.end);
+const ftyp=find(top,'ftyp');
+const mvhd=find(moovKids,'mvhd');
+const mvex=find(moovKids,'mvex');
+
+const trex={};
+if(mvex){
+for(const t of all(kids(mvex.body,mvex.end),'trex')){
+const b=t.body;
+trex[u32(b+4)]={sdi:u32(b+8),dur:u32(b+12),size:u32(b+16),flags:u32(b+20)};
+}
+}
+
+const tracks={};
+const traks=all(moovKids,'trak');
+for(const trak of traks){
+const tk=kids(trak.body,trak.end);
+const tkhd=find(tk,'tkhd');
+const id=dv.getUint8(tkhd.body)===1?u32(tkhd.body+20):u32(tkhd.body+12);
+const mdia=find(tk,'mdia');
+const md=kids(mdia.body,mdia.end);
+const mdhd=find(md,'mdhd');
+const hdlr=find(md,'hdlr');
+const minf=find(md,'minf');
+const mi=kids(minf.body,minf.end);
+const stbl=find(mi,'stbl');
+const stsd=find(kids(stbl.body,stbl.end),'stsd');
+const v=dv.getUint8(mdhd.body);
+tracks[id]={
+id,trak,tk,tkhd,mdia,md,mdhd,hdlr,minf,mi,stsd,
+type:tag(hdlr.body+8),
+timescale:v===1?u32(mdhd.body+20):u32(mdhd.body+12),
+samples:[],chunks:[]
+};
+}
+
+const moofs=top.filter(b=>b.type==='moof');
+let mdatOffset=0;
+const dataParts=[];
+for(const moof of moofs){
+const mk=kids(moof.body,moof.end);
+for(const traf of all(mk,'traf')){
+const tf=kids(traf.body,traf.end);
+const tfhd=find(tf,'tfhd');
+const flags=u32(tfhd.body)&0xffffff;
+const id=u32(tfhd.body+4);
+const tr=tracks[id];
+if(!tr)continue;
+const dflt=trex[id]||{dur:0,size:0,flags:0};
+let p=tfhd.body+8;
+let base=moof.start;
+if(flags&1){base=u64(p);p+=8;}
+if(flags&2)p+=4;
+let dDur=dflt.dur,dSize=dflt.size,dFlags=dflt.flags;
+if(flags&8){dDur=u32(p);p+=4;}
+if(flags&0x10){dSize=u32(p);p+=4;}
+if(flags&0x20){dFlags=u32(p);p+=4;}
+for(const trun of all(tf,'trun')){
+const ver=dv.getUint8(trun.body);
+const tf2=u32(trun.body)&0xffffff;
+const count=u32(trun.body+4);
+let q=trun.body+8;
+let dataOff=0;
+if(tf2&1){dataOff=i32(q);q+=4;}
+let first=null;
+if(tf2&4){first=u32(q);q+=4;}
+let pos=base+dataOff;
+const chunkStart=mdatOffset;
+let n=0;
+for(let i=0;i<count;i++){
+let d=dDur,s=dSize,f=dFlags,c=0;
+if(tf2&0x100){d=u32(q);q+=4;}
+if(tf2&0x200){s=u32(q);q+=4;}
+if(tf2&0x400){f=u32(q);q+=4;}
+if(i===0&&first!==null)f=first;
+if(tf2&0x800){c=ver===0?u32(q):i32(q);q+=4;}
+tr.samples.push({d,s,f,c});
+dataParts.push(src.subarray(pos,pos+s));
+mdatOffset+=s;
+pos+=s;
+n++;
+}
+tr.chunks.push({start:chunkStart,n});
+}
+}
+}
+
+function stblFor(tr,mdatBase){
+const sm=tr.samples;
+const parts=[src.subarray(tr.stsd.start,tr.stsd.end)];
+
+const sttsE=[];
+for(const s of sm){
+const l=sttsE[sttsE.length-1];
+if(l&&l[1]===s.d)l[0]++;
+else sttsE.push([1,s.d]);
+}
+parts.push(box('stts',u32b(0,sttsE.length),...sttsE.map(e=>u32b(e[0],e[1]))));
+
+if(tr.type==='vide'){
+const sync=[];
+sm.forEach((s,i)=>{if(!(s.f&0x10000))sync.push(i+1);});
+if(sync.length&&sync.length<sm.length){
+parts.push(box('stss',u32b(0,sync.length),u32b(...sync)));
+}
+}
+
+if(sm.some(s=>s.c!==0)){
+const hasNeg=sm.some(s=>s.c<0);
+const e=[];
+for(const s of sm){
+const l=e[e.length-1];
+if(l&&l[1]===s.c)l[0]++;
+else e.push([1,s.c]);
+}
+const body=[u32b(hasNeg?0x01000000:0,e.length)];
+for(const x of e){
+const o=new Uint8Array(8);
+const d=new DataView(o.buffer);
+d.setUint32(0,x[0]);
+if(hasNeg)d.setInt32(4,x[1]);else d.setUint32(4,x[1]);
+body.push(o);
+}
+parts.push(box('ctts',...body));
+}
+
+const stscE=[];
+tr.chunks.forEach((c,i)=>{
+const l=stscE[stscE.length-1];
+if(!l||l[1]!==c.n)stscE.push([i+1,c.n,1]);
+});
+parts.push(box('stsc',u32b(0,stscE.length),...stscE.map(e=>u32b(e[0],e[1],e[2]))));
+
+parts.push(box('stsz',u32b(0,0,sm.length),u32b(...sm.map(s=>s.s))));
+parts.push(box('stco',u32b(0,tr.chunks.length),u32b(...tr.chunks.map(c=>mdatBase+c.start))));
+return box('stbl',...parts);
+}
+
+function patchDur(bytes,off,ver,dur){
+const o=bytes.slice();
+const d=new DataView(o.buffer);
+if(ver===1){
+d.setUint32(off,Math.floor(dur/4294967296));
+d.setUint32(off+4,dur>>>0);
+}else d.setUint32(off,dur>>>0);
+return o;
+}
+
+const mvVer=dv.getUint8(mvhd.body);
+const movieTS=mvVer===1?u32(mvhd.body+20):u32(mvhd.body+12);
+
+function buildMoov(mdatBase){
+let maxDur=0;
+const trakBoxes=[];
+for(const id of Object.keys(tracks)){
+const tr=tracks[id];
+const mediaDur=tr.samples.reduce((a,s)=>a+s.d,0);
+const movDur=Math.round(mediaDur*movieTS/tr.timescale);
+if(movDur>maxDur)maxDur=movDur;
+
+const mv=dv.getUint8(tr.mdhd.body);
+const mdhdRaw=patchDur(src.subarray(tr.mdhd.start,tr.mdhd.end),8+(mv===1?24:16),mv,mediaDur);
+const tv=dv.getUint8(tr.tkhd.body);
+const tkhdRaw=patchDur(src.subarray(tr.tkhd.start,tr.tkhd.end),8+(tv===1?28:20),tv,movDur);
+
+const minfParts=[];
+for(const b of tr.mi){
+if(b.type==='stbl')minfParts.push(stblFor(tr,mdatBase));
+else minfParts.push(src.subarray(b.start,b.end));
+}
+const mdiaParts=[mdhdRaw,src.subarray(tr.hdlr.start,tr.hdlr.end),box('minf',...minfParts)];
+trakBoxes.push(box('trak',tkhdRaw,box('mdia',...mdiaParts)));
+}
+const mvRaw=patchDur(src.subarray(mvhd.start,mvhd.end),8+(mvVer===1?24:16),mvVer,maxDur);
+return box('moov',mvRaw,...trakBoxes);
+}
+
+const ftypBytes=ftyp?src.subarray(ftyp.start,ftyp.end):box('ftyp',new Uint8Array([105,115,111,109,0,0,2,0,105,115,111,109,105,115,111,50,97,118,99,49,109,112,52,49]));
+const mdatSize=mdatOffset;
+const draft=buildMoov(0);
+const base=ftypBytes.length+draft.length+8;
+const finalMoov=buildMoov(base);
+
+const mdatHead=new Uint8Array(8);
+new DataView(mdatHead.buffer).setUint32(0,mdatSize+8);
+mdatHead.set([109,100,97,116],4);
+
+return cat([ftypBytes,finalMoov,mdatHead,...dataParts]);
+   }
 /* =========================================
    RECORDING ENGINE
 ========================================= */
@@ -777,7 +1015,7 @@ activeRecorder=null;
 reject(new Error('Recording failed. Try a shorter clip.'));
 };
 
-rec.onstop=()=>{
+rec.onstop=async()=>{
 cleanup();
 activeRecorder=null;
 
@@ -790,7 +1028,13 @@ return;
 }
 
 if(isMP4){
+try{
+const fixed=aivoraFixMp4(await blob.arrayBuffer());
+resolve({blob:new Blob([fixed],{type:'video/mp4'}),ext:'mp4'});
+}catch(err){
+console.error('MP4 fix failed:',err);
 resolve({blob,ext:'mp4'});
+}
 return;
 }
 
