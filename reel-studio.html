@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -482,6 +481,31 @@ draw();
 $('shortsTab').onclick=()=>setMode('shorts');
 $('twitterTab').onclick=()=>setMode('card');
 
+/* =========================================
+   FORMAT SUPPORT (MP4 first, WebM backup)
+========================================= */
+
+function mimeType(){
+if(!window.MediaRecorder)return'';
+return[
+'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+'video/mp4;codecs=avc1.4D401E,mp4a.40.2',
+'video/mp4;codecs=avc1.640028,mp4a.40.2',
+'video/mp4;codecs=avc1,mp4a.40.2',
+'video/mp4',
+'video/webm;codecs=vp9,opus',
+'video/webm;codecs=vp8,opus',
+'video/webm'
+].find(t=>MediaRecorder.isTypeSupported(t))||'';
+}
+
+function formatNote(){
+const m=mimeType();
+if(!m)return'Video export is not supported in this browser.';
+if(m.startsWith('video/mp4'))return'Export format: MP4 (ready for YouTube, Instagram and TikTok).';
+return'Export format: WebM. This browser cannot make MP4, so YouTube, Instagram or TikTok may not accept it. Update Chrome and try again.';
+}
+
 $('videoFile').addEventListener('change',e=>{
 const f=e.target.files&&e.target.files[0];
 if(!f)return;
@@ -497,7 +521,7 @@ $('startTime').max=video.duration;
 $('endTime').max=video.duration;
 $('endTime').value=Math.min(45,video.duration).toFixed(1);
 $('makeVideo').disabled=false;
-$('renderStatus').textContent=`Video loaded · ${video.duration.toFixed(1)} seconds`;
+$('renderStatus').textContent=`Video loaded · ${video.duration.toFixed(1)} seconds · ${formatNote()}`;
 video.currentTime=0;
 draw();
 };
@@ -660,15 +684,6 @@ area.appendChild(b);
 });
 };
 
-function mimeType(){
-if(!window.MediaRecorder)return'';
-return[
-'video/webm;codecs=vp9,opus',
-'video/webm;codecs=vp8,opus',
-'video/webm'
-].find(t=>MediaRecorder.isTypeSupported(t))||'';
-}
-
 /* =========================================
    RECORDING ENGINE
 ========================================= */
@@ -678,9 +693,12 @@ return new Promise(async(resolve,reject)=>{
 const mime=mimeType();
 
 if(!mime){
-reject(new Error('WebM recording is not supported in this browser.'));
+reject(new Error('Video recording is not supported in this browser.'));
 return;
 }
+
+const isMP4=mime.startsWith('video/mp4');
+const blobType=isMP4?'video/mp4':'video/webm';
 
 let stream=null;
 let audio=null;
@@ -701,8 +719,7 @@ try{
 video.pause();
 
 await new Promise((ok,no)=>{
-let settled
-=false;
+let settled=false;
 
 const done=(success,error)=>{
 if(settled)return;
@@ -743,7 +760,8 @@ audio.getAudioTracks().forEach(track=>stream.addTrack(track));
 
 rec=new MediaRecorder(stream,{
 mimeType:mime,
-videoBitsPerSecond:5000000
+videoBitsPerSecond:5000000,
+audioBitsPerSecond:128000
 });
 
 activeRecorder=rec;
@@ -764,10 +782,15 @@ cleanup();
 activeRecorder=null;
 
 const elapsed=Math.max(100,performance.now()-startedAt);
-const blob=new Blob(chunks,{type:mime});
+const blob=new Blob(chunks,{type:blobType});
 
 if(!blob.size){
 reject(new Error('Empty video generated.'));
+return;
+}
+
+if(isMP4){
+resolve({blob,ext:'mp4'});
 return;
 }
 
@@ -777,7 +800,7 @@ let repaired=false;
 const fallback=setTimeout(()=>{
 if(!repaired){
 repaired=true;
-resolve(blob);
+resolve({blob,ext:'webm'});
 }
 },5000);
 
@@ -786,20 +809,20 @@ window.ysFixWebmDuration(blob,elapsed,fixedBlob=>{
 if(repaired)return;
 repaired=true;
 clearTimeout(fallback);
-resolve(fixedBlob&&fixedBlob.size?fixedBlob:blob);
+resolve({blob:fixedBlob&&fixedBlob.size?fixedBlob:blob,ext:'webm'});
 });
 }catch(error){
 clearTimeout(fallback);
 console.error('Duration repair failed:',error);
-resolve(blob);
+resolve({blob,ext:'webm'});
 }
 }else{
-console.warn('Duration repair library unavailable.');
-resolve(blob);
+resolve({blob,ext:'webm'});
 }
 };
 
-rec.start(250);
+if(isMP4)rec.start();
+else rec.start(250);
 startedAt=performance.now();
 
 const stop=()=>{
@@ -883,6 +906,7 @@ $('downloads').replaceChildren();
 
 try{
 const duration=(end-start)/count;
+let lastExt='mp4';
 
 for(let i=0;i<count;i++){
 const clipStart=start+i*duration;
@@ -890,7 +914,9 @@ const clipEnd=i===count-1?end:start+(i+1)*duration;
 
 $('renderStatus').textContent=`Creating clip ${i+1} of ${count}...`;
 
-const blob=await recordOne(clipStart,clipEnd);
+const result=await recordOne(clipStart,clipEnd);
+const blob=result.blob;
+lastExt=result.ext;
 
 if(!blob||!blob.size){
 throw new Error('Export produced an empty video.');
@@ -902,8 +928,8 @@ item.className='download-item';
 
 const link=document.createElement('a');
 link.href=url;
-link.download=`AIVORA-Clip-${i+1}.webm`;
-link.textContent=`⬇ Download Clip ${i+1}`;
+link.download=`AIVORA-Clip-${i+1}.${result.ext}`;
+link.textContent=`⬇ Download Clip ${i+1} (${result.ext.toUpperCase()})`;
 
 item.appendChild(link);
 $('downloads').appendChild(item);
@@ -912,7 +938,9 @@ link.click();
 setTimeout(()=>URL.revokeObjectURL(url),120000);
 }
 
-$('renderStatus').textContent=`Successfully created ${count} clip(s)!`;
+$('renderStatus').textContent=lastExt==='mp4'
+?`Created ${count} MP4 clip(s). Ready to upload.`
+:`Created ${count} WebM clip(s). This format may not upload to YouTube, Instagram or TikTok. Use Chrome (latest) for MP4.`;
 
 }catch(error){
 console.error('AIVORA export error:',error);
@@ -938,5 +966,3 @@ $('renderStatus').textContent='Choose a video to begin.';
 </script>
 </body>
 </html>
-
-   
